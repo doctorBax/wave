@@ -31,7 +31,8 @@ mac:
       to: bin
       filter:
         - "**/*"
-  afterPack: scripts/after-pack-mac.cjs
+# Top-level hook: ad-hoc signs Wave.app and the bundled core right after packing.
+afterPack: scripts/after-pack-mac.cjs
 dmg:
   title: Wave ${version}
   artifactName: Wave-${version}-mac-x64.${ext}
