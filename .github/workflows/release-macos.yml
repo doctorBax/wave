@@ -1,0 +1,147 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Attach the built DMG to this existing release tag (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Fetch sing-box core for tests (linux-x64)
+        run: node scripts/fetch-core.mjs --target linux-x64
+
+      - run: npm run typecheck
+      - run: npm test
+
+  macos-intel:
+    needs: test
+    # x64 (Intel) runner. The DMG itself targets macOS 10.15 Catalina:
+    # Electron is pinned to 32.3.3 and sing-box to 1.8.14 (minos 10.13).
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - name: Fetch sing-box core (darwin-x64, macOS 10.13+)
+        run: node scripts/fetch-core.mjs --target darwin-x64
+
+      - name: Verify core binary targets macOS 10.13
+        run: |
+          set -euo pipefail
+          min_os() {
+            if command -v vtool >/dev/null 2>&1; then
+              vtool -show-build "$1" | awk '/minos/ {print $2; exit}'
+            else
+              otool -l "$1" | awk '/minos/ {print $2; exit}'
+            fi
+          }
+          file resources/core/darwin-x64/sing-box
+          resources/core/darwin-x64/sing-box version
+          MINOS=$(min_os resources/core/darwin-x64/sing-box)
+          echo "sing-box minos=$MINOS"
+          case "$MINOS" in
+            10.13|10.13.*) echo "OK: sing-box runs on macOS 10.13+ (Catalina included)";;
+            *) echo "unexpected sing-box minos: $MINOS"; exit 1;;
+          esac
+
+      - name: Build app bundles
+        run: npm run build
+
+      - name: Package DMG (x64, ad-hoc signed)
+        run: npx electron-builder --mac --x64 --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Verify app bundle and Catalina target
+        run: |
+          set -euo pipefail
+          echo "--- release dir ---"
+          ls -la release
+          APP=$(find release -maxdepth 2 -name "Wave.app" -type d | head -1)
+          echo "APP=$APP"
+          test -n "$APP"
+          test -x "$APP/Contents/MacOS/Wave"
+          test -x "$APP/Contents/Resources/bin/sing-box"
+          echo "--- Info.plist ---"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist"
+          LSMIN=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$APP/Contents/Info.plist")
+          echo "LSMinimumSystemVersion=$LSMIN"
+          case "$LSMIN" in
+            10.15|10.15.*) echo "OK: app declares macOS 10.15+";;
+            *) echo "unexpected LSMinimumSystemVersion: $LSMIN"; exit 1;;
+          esac
+          echo "--- Electron Framework min OS ---"
+          FW="$APP/Contents/Frameworks/Electron Framework.framework/Electron Framework"
+          if command -v vtool >/dev/null 2>&1; then
+            vtool -show-build "$FW" | sed -n '1,14p'
+          else
+            otool -l "$FW" | grep -A4 LC_BUILD_VERSION | head -8
+          fi
+          echo "--- signatures ---"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv "$APP/Contents/Resources/bin/sing-box" 2>&1 | head -8
+          echo "--- architectures ---"
+          file "$APP/Contents/MacOS/Wave" "$APP/Contents/Resources/bin/sing-box"
+          lipo -archs "$APP/Contents/MacOS/Wave"
+          echo "--- dmg ---"
+          ls -lh release/*.dmg
+
+      - name: Mount DMG and check layout
+        run: |
+          set -euo pipefail
+          DMG=$(ls release/Wave-*-mac-x64.dmg | head -1)
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint /tmp/wave-dmg
+          ls -la /tmp/wave-dmg
+          test -d "/tmp/wave-dmg/Wave.app"
+          test -L "/tmp/wave-dmg/Applications"
+          du -sh /tmp/wave-dmg
+          hdiutil detach /tmp/wave-dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wave-mac-x64-dmg
+          path: release/Wave-*-mac-x64.dmg
+          if-no-files-found: error
+
+      - name: Create GitHub Release and attach DMG
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          DMG=$(ls release/Wave-*-mac-x64.dmg | head -1)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$DMG" --repo "$GITHUB_REPOSITORY" \
+              --title "Wave $TAG" --notes-file docs/RELEASE_NOTES.md --verify-tag
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
